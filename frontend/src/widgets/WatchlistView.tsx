@@ -339,7 +339,7 @@ export const WatchlistView: React.FC<WatchlistViewProps> = ({
         <div className="wl-notice__head">
           <span className="wl-notice__tag">口径提示</span>
           <span className="wl-notice__summary">
-            内置美股 Top 10 非金融市值（已剔除金融股，PE 易失真）
+            内置美股 Top 100 非金融市值（已剔除金融股与 REITs，PE 易失真）
           </span>
           <button
             type="button"
@@ -351,10 +351,9 @@ export const WatchlistView: React.FC<WatchlistViewProps> = ({
           </button>
         </div>
         <p className="wl-notice__text">
-          默认内置 <strong>美股 Top 10 非金融市值</strong>公司（已剔除伯克希尔{" "}
-          <code>BRK.B</code>、摩根大通 <code>JPM</code>{" "}
-          等金融股，由非金融市值顺位递补如沃尔玛 <code>WMT</code>
-          ）。银行、保险及综合金融企业受高杠杆、准备金计提与投资公允价值浮盈浮亏影响，
+          默认内置 <strong>美股 Top 100 非金融市值</strong>公司（已剔除伯克希尔{" "}
+          <code>BRK.B</code>、摩根大通 <code>JPM</code>、Visa <code>V</code>{" "}
+          等金融股及 REITs，由非金融市值顺位递补）。银行、保险及综合金融企业受高杠杆、准备金计提与投资公允价值浮盈浮亏影响，
           <strong>市盈率 (PE) 易失真</strong>，常规估值更适合结合{" "}
           <strong>PB（市净率）与 ROE</strong>；
           {!isStatic

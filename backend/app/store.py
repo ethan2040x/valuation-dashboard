@@ -12,6 +12,7 @@ from typing import Any, Iterator
 from app.config import (
     DB_PATH,
     DEFAULT_EQUITIES,
+    DEFAULT_EQUITY_GROUP_NAME,
     DEFAULT_INSTRUMENT_NAME,
     DEFAULT_INSTRUMENT_SYMBOL,
     INSTRUMENTS,
@@ -146,11 +147,12 @@ _INSTRUMENT_SELECT_COLS = (
     "id, symbol, name, kind, en_name, sector, group_name, currency, etf_ticker, description, enabled, created_at"
 )
 
-_DEFAULT_EQUITIES_SEED_VERSION = "2"
+_DEFAULT_EQUITIES_SEED_VERSION = "3"
 _V1_TOP10_GROUP_NAME = "Top 10 市值"
 _V2_TOP10_GROUP_NAME = "Top 10 非金融市值"
 _V1_EXCLUDED_FINANCIAL_SYMBOLS = ("BRK.B",)
 _V2_ADDED_EQUITY_SYMBOLS = ("WMT",)
+_V2_TOP10_SYMBOLS = ("NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "AVGO", "TSLA", "LLY", "WMT")
 
 _INSTRUMENT_EXCLUSIVE_JOBS: dict[str, set[str]] = {
     "qqq_holdings": {"NDX"},
@@ -271,7 +273,19 @@ class ValuationStore:
                         if eq["symbol"] in added_set:
                             self._insert_default_equity(conn, eq, ts)
 
-            if current_ver is None or current_ver == "1":
+            if current_ver in ("1", "2"):
+                # v3: widen the built-in universe from Top 10 to ~Top 100 non-financial names.
+                # Only names new in v3 are inserted, so Top 10 names a user deleted stay deleted.
+                conn.execute(
+                    "UPDATE instruments SET group_name = ? WHERE kind = 'equity' AND group_name = ?",
+                    (DEFAULT_EQUITY_GROUP_NAME, _V2_TOP10_GROUP_NAME),
+                )
+                v2_set = set(_V2_TOP10_SYMBOLS)
+                for eq in DEFAULT_EQUITIES:
+                    if eq["symbol"] not in v2_set:
+                        self._insert_default_equity(conn, eq, ts)
+
+            if current_ver != _DEFAULT_EQUITIES_SEED_VERSION:
                 conn.execute(
                     """
                     INSERT INTO app_settings (key, value, updated_at)
@@ -800,6 +814,21 @@ class ValuationStore:
                 SELECT date, price, eps_ttm, eps_fwd, market_cap, source, fetched_at
                 FROM equity_snapshots
                 WHERE instrument_id = ? AND price IS NOT NULL AND price > 0
+                ORDER BY date DESC, fetched_at DESC, id DESC
+                LIMIT 1
+                """,
+                (instrument_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_latest_equity_market_cap(self, instrument_id: int) -> dict[str, Any] | None:
+        """Most recent snapshot that carries a market cap (date, price, market_cap)."""
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT date, price, market_cap
+                FROM equity_snapshots
+                WHERE instrument_id = ? AND market_cap IS NOT NULL AND market_cap > 0
                 ORDER BY date DESC, fetched_at DESC, id DESC
                 LIMIT 1
                 """,

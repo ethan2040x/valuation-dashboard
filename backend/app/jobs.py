@@ -57,6 +57,22 @@ def _market_today_iso() -> str:
     return datetime.now(ZoneInfo("America/New_York")).date().isoformat()
 
 
+MARKET_CAP_REFRESH_DAYS = 7
+
+
+def _carry_market_cap(cap_row: dict[str, Any] | None, price: float | None) -> float | None:
+    """Scale the last known market cap to today's price; None when it cannot be derived."""
+    if cap_row is None:
+        return None
+    cap = cap_row.get("market_cap")
+    old_price = cap_row.get("price")
+    if not cap or cap <= 0:
+        return None
+    if price is None or price <= 0 or not old_price or old_price <= 0:
+        return float(cap)
+    return float(cap) * float(price) / float(old_price)
+
+
 def run_equity_refresh(
     store: ValuationStore,
     symbols: list[str] | None = None,
@@ -118,12 +134,33 @@ def run_equity_refresh(
                     reused_quotes = cand
                     eff_date = local_today
 
+    # Constituent quotes carry no market cap: reuse the last fetched cap (scaled by the price
+    # move, share count assumed stable) and re-fetch once it is older than the refresh window.
+    known_caps: dict[str, dict[str, Any]] = {}
+    for sym in target_symbols:
+        inst_row = store.get_instrument(sym)
+        if inst_row is not None:
+            cap_row = store.get_latest_equity_market_cap(int(inst_row["id"]))
+            if cap_row is not None:
+                known_caps[sym] = cap_row
+
+    def _cap_is_stale(sym: str) -> bool:
+        cap_row = known_caps.get(sym)
+        if cap_row is None:
+            return True
+        try:
+            age_days = (date.fromisoformat(eff_date) - date.fromisoformat(cap_row["date"])).days
+        except ValueError:
+            return True
+        return age_days > MARKET_CAP_REFRESH_DAYS
+
     remaining = [
         sym
         for sym in target_symbols
         if sym not in reused_quotes
         or reused_quotes[sym].price is None
         or (reused_quotes[sym].eps_ttm is None and reused_quotes[sym].eps_fwd is None)
+        or _cap_is_stale(sym)
     ]
 
     fetched_map: dict[str, Any] = {}
@@ -175,7 +212,7 @@ def run_equity_refresh(
                 price=rq.price,
                 eps_ttm=rq.eps_ttm,
                 eps_fwd=rq.eps_fwd,
-                market_cap=None,
+                market_cap=_carry_market_cap(known_caps.get(sym), rq.price),
                 source="equity+yfinance",
             )
             reused_count += 1

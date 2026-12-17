@@ -77,12 +77,12 @@ def test_legacy_db_migration_and_onetime_top10_seeding(tmp_path):
     indices = store.list_instruments(kind="index")
     equities = store.list_instruments(kind="equity")
     assert [i["symbol"] for i in indices] == ["NDX", "SPY"]
-    assert len(equities) == len(DEFAULT_EQUITIES) == 10
+    assert len(equities) == len(DEFAULT_EQUITIES) >= 100
     default_syms = {e["symbol"] for e in DEFAULT_EQUITIES}
     assert "BRK.B" not in default_syms
     assert "WMT" in default_syms
     assert {i["symbol"] for i in equities} == default_syms
-    assert all(i["group_name"] == "Top 10 非金融市值" for i in equities)
+    assert all(i["group_name"] == "Top 100 非金融市值" for i in equities)
 
     # Index deletion must be rejected
     with pytest.raises(ValueError, match="Cannot delete index"):
@@ -93,7 +93,7 @@ def test_legacy_db_migration_and_onetime_top10_seeding(tmp_path):
     store_reloaded = ValuationStore(db_path)
     equities_after = {i["symbol"] for i in store_reloaded.list_instruments(kind="equity")}
     assert "TSLA" not in equities_after
-    assert len(equities_after) == 9
+    assert len(equities_after) == len(DEFAULT_EQUITIES) - 1
 
 
 def test_v1_top10_migration_replaces_financial_brk_with_wmt_preserving_user_edits(tmp_path):
@@ -159,14 +159,14 @@ def test_v1_top10_migration_replaces_financial_brk_with_wmt_preserving_user_edit
     conn.close()
 
     store = ValuationStore(db_path)
-    assert store.get_setting("default_equities_seeded") == "2"
+    assert store.get_setting("default_equities_seeded") == "3"
 
     assert store.get_instrument("BRK.B") is None
     assert store.get_instrument("TSLA") is None
 
     wmt = store.get_instrument("WMT")
     assert wmt is not None
-    assert wmt["group_name"] == "Top 10 非金融市值"
+    assert wmt["group_name"] == "Top 100 非金融市值"
 
     amd = store.get_instrument("AMD")
     assert amd is not None
@@ -174,20 +174,12 @@ def test_v1_top10_migration_replaces_financial_brk_with_wmt_preserving_user_edit
 
     equities = store.list_instruments(kind="equity")
     by_sym = {e["symbol"]: e for e in equities}
-    assert set(by_sym.keys()) == {
-        "NVDA",
-        "AAPL",
-        "MSFT",
-        "AMZN",
-        "GOOGL",
-        "META",
-        "AVGO",
-        "LLY",
-        "WMT",
-        "AMD",
-    }
-    for sym in ("NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "AVGO", "LLY", "WMT"):
-        assert by_sym[sym]["group_name"] == "Top 10 非金融市值"
+    expected = {e["symbol"] for e in DEFAULT_EQUITIES} - {"TSLA"}
+    assert set(by_sym.keys()) == expected
+    for sym in ("NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "AVGO", "LLY", "WMT", "ORCL"):
+        assert by_sym[sym]["group_name"] == "Top 100 非金融市值"
+    # AMD was a user pick before v3 added it to the defaults: it keeps the user's group
+    assert by_sym["AMD"]["group_name"] == "自选股"
 
     # Dependent BRK.B rows must be fully cleaned up
     with store.connect() as verify_conn:
@@ -385,6 +377,15 @@ def test_equity_refresh_reuses_constituent_snapshots(tmp_path):
         fundamentals_source=ndx_fund,
     )
 
+    # A recent market cap lets reused constituent quotes skip the yfinance fetch
+    for sym, price, cap in (("NVDA", 100.0, 3.0e12), ("AAPL", 200.0, 3.3e12)):
+        inst_id = int(store.get_instrument(sym)["id"])
+        store.save_equity_snapshot(
+            inst_id,
+            "2026-11-17",
+            EquitySnapshot(price=price, eps_ttm=None, eps_fwd=None, market_cap=cap),
+        )
+
     store.upsert_instrument("AMD", name="超威半导体", kind="equity")
     eq_fund = _RecordingFundamentals(
         {
@@ -403,9 +404,52 @@ def test_equity_refresh_reuses_constituent_snapshots(tmp_path):
     assert res["fetched"] == 1
     assert eq_fund.requested_batches == [["AMD"]]
 
+    nvda_latest = store.get_latest_equity_snapshot(int(store.get_instrument("NVDA")["id"]))
+    assert nvda_latest["date"] == "2026-11-20"
+    # Carried cap scales with price: 3.0e12 * 140 / 100
+    assert nvda_latest["market_cap"] == pytest.approx(4.2e12)
+
     nvda_snap = get_snapshot_payload(store, "NVDA")
     assert nvda_snap["indicators"]["pe_ttm"]["latest"]["value"] == pytest.approx(50.0, rel=1e-4)
     assert nvda_snap["indicators"]["pe_fwd"]["latest"]["value"] == pytest.approx(35.0, rel=1e-4)
+
+
+def test_equity_refresh_refetches_reused_quote_when_market_cap_is_stale(tmp_path):
+    """A reused constituent quote is re-fetched once its last known market cap is too old."""
+    store = ValuationStore(tmp_path / "stale_cap.db")
+    run_daily_refresh(
+        store,
+        instrument_symbol="NDX",
+        holdings_source=_StubHoldings("2026-11-20", [HoldingItem("NVDA", 1.0)]),
+        fundamentals_source=_RecordingFundamentals(
+            {"NVDA": FundamentalItem("NVDA", price=140.0, eps_ttm=2.8, eps_fwd=4.0)}
+        ),
+    )
+    inst_id = int(store.get_instrument("NVDA")["id"])
+    store.save_equity_snapshot(
+        inst_id,
+        "2026-10-01",
+        EquitySnapshot(price=100.0, eps_ttm=None, eps_fwd=None, market_cap=3.0e12),
+    )
+
+    eq_fund = _RecordingFundamentals(
+        {
+            "NVDA": FundamentalItem(
+                "NVDA", price=141.0, eps_ttm=2.8, eps_fwd=4.0, market_cap=3.44e12
+            ),
+        }
+    )
+    res = run_equity_refresh(
+        store,
+        symbols=["NVDA"],
+        fundamentals_source=eq_fund,
+        reuse_constituents=True,
+        as_of_date="2026-11-20",
+    )
+    assert eq_fund.requested_batches == [["NVDA"]]
+    assert res["fetched"] == 1
+    latest = store.get_latest_equity_snapshot(inst_id)
+    assert latest["market_cap"] == pytest.approx(3.44e12)
 
 
 def test_batch_csv_import_watchlist_crud_and_compact_export(tmp_path):
